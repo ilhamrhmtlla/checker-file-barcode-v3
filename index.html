@@ -344,7 +344,8 @@
     const HEADER_IGNORE_WORDS = ["pelanggan", "supplier", "pemasok", "customer", "vendor"];
     const KODE_KEYS = ["kd. item", "kd item", "kode item", "kode barang", "kode", "sku"];
     const NAMA_KEYS = ["nama item", "nama barang", "nama", "deskripsi"];
-    const QTY_KEYS = ["jml", "qty", "kuantitas", "jumlah"];
+    const QTY_HEADER = /^(?:jmlh?\.?|qty\.?|quantity|kuantitas|jumlah)$/i;
+    const QTY_QUALIFIED_HEADER = /^(?:jmlh?\.?|qty\.?|quantity|kuantitas|jumlah)\s+(?:barang|item|produk|pesanan|jual|kirim|unit|pcs|beli|order)$/i;
     // Only standalone report labels are summaries; product names may contain these words.
     const SUMMARY_LABEL = /^(?:sub\s*total|grand\s*total|total(?:\s+(?:qty|jumlah|item|barang|keseluruhan))?|ppn|diskon|pajak|biaya(?:\s+pengiriman)?|jumlah item|pot\.?|periode|laporan|keseluruhan|alamat|no transaksi|dept\.?)\s*:?$/i;
 
@@ -367,6 +368,7 @@
             if (!row || row.length === 0) continue;
 
             let tempKode = -1, tempBarcode = -1, tempNama = -1, tempQty = -1;
+            let qtyPriority = 0, colNumberIdx = -1, colBatchIdx = -1, colExpiryIdx = -1;
 
             for (let j = 0; j < row.length; j++) {
                 const cell = cellText(row[j]).toLowerCase();
@@ -384,9 +386,14 @@
                     }
                 }
 
-                if (QTY_KEYS.some(k => cell === k || cell.includes(k))) {
-                    if (tempQty === -1) tempQty = j;
+                const priority = QTY_HEADER.test(cell) ? 2 : QTY_QUALIFIED_HEADER.test(cell) ? 1 : 0;
+                if (priority > qtyPriority) {
+                    tempQty = j;
+                    qtyPriority = priority;
                 }
+                if (/^(?:no\.?|nomor)$/.test(cell)) colNumberIdx = j;
+                if (/^(?:batch|no\.?\s*batch|nomor batch)$/.test(cell)) colBatchIdx = j;
+                if (/^(?:ed|exp\.?|expired|expiry|tgl\.?\s*(?:expired|kedaluwarsa)|kedaluwarsa)$/.test(cell)) colExpiryIdx = j;
             }
 
             if (tempQty !== -1 && (tempNama !== -1 || tempKode !== -1 || tempBarcode !== -1)) {
@@ -396,7 +403,7 @@
                     colKodeIdx: tempKode,
                     colBarcodeIdx: tempBarcode,
                     colNamaIdx: tempNama,
-                    colQtyIdx: tempQty
+                    colQtyIdx: tempQty, colNumberIdx, colBatchIdx, colExpiryIdx
                 };
             }
         }
@@ -407,6 +414,9 @@
         const header = detectHeader(rows);
         const items = [];
         let mode, colKodeIdx, colBarcodeIdx, colNamaIdx, colQtyIdx, start;
+        let previousItem = null, pageHeader = -2;
+        const layoutKeys = ['colKodeIdx', 'colBarcodeIdx', 'colNamaIdx', 'colQtyIdx',
+                            'colNumberIdx', 'colBatchIdx', 'colExpiryIdx'];
 
         if (header) {
             mode = "header";
@@ -434,7 +444,24 @@
             const qtyRaw = colQtyIdx !== -1 ? row[colQtyIdx] : "";
 
             if (!kode && !barcode && !nama) continue;
-            if (detectHeader([row])) continue; // Repeated table header on another printed page.
+            const repeatedHeader = detectHeader([row]);
+            if (repeatedHeader) {
+                if (header && layoutKeys.every(k => header[k] === repeatedHeader[k])) pageHeader = i;
+                else previousItem = null;
+                continue;
+            }
+
+            // An Accurate print export can split an item's text across a repeated table header.
+            // Require matching layout and complementary batch/expiry fragments, not just blank Qty.
+            if (previousItem && i === pageHeader + 1 && nama && !kode && !barcode && !cellText(qtyRaw) &&
+                header.colNumberIdx >= 0 && header.colBatchIdx >= 0 && header.colExpiryIdx >= 0 &&
+                !cellText(row[header.colNumberIdx]) &&
+                /,\s*$/.test(previousItem.batch) && cellText(row[header.colBatchIdx]) &&
+                /^,\s*\S/.test(cellText(row[header.colExpiryIdx]))) {
+                previousItem.item.name += ' ' + nama;
+                previousItem = null;
+                continue;
+            }
             if ((!kode && !barcode && SUMMARY_LABEL.test(nama)) ||
                 (!nama && !barcode && SUMMARY_LABEL.test(kode))) continue;
 
@@ -446,13 +473,18 @@
             if (qty === null) throw new Error((sheetName ? 'Sheet "' + sheetName + '", ' : '') + 'baris Excel ' + (i + 1) + ': jumlah untuk "' + (nama || kode || barcode) + '" tidak valid. Gunakan bilangan bulat positif (contoh: 1000 atau 1.000; koma untuk desimal). File tidak dimuat agar item tidak terlewat.');
             if (!kode && nama) kode = "BARANG-" + (i + 1);
 
-            items.push({
+            const item = {
                 code: kode,
                 barcode: barcode || kode, // default: pakai Kd. Item bila barcode kosong
                 name: nama || kode || barcode,
                 target: qty,
                 scanned: 0
-            });
+            };
+            items.push(item);
+            previousItem = header && header.colNumberIdx >= 0 && header.colBatchIdx >= 0 &&
+                /^\d+$/.test(cellText(row[header.colNumberIdx])) && (barcode || cellText(row[colKodeIdx]))
+                ? { item, batch: cellText(row[header.colBatchIdx]) }
+                : null;
         }
         return { items, mode, header };
     }
